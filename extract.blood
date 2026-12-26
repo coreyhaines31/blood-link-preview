@@ -1,0 +1,270 @@
+/// Reads a page's preview metadata from its HTML without running any script.
+///
+/// The scanner walks the markup once, front to back. It reads `<title>`, `<meta>`, `<link>` and
+/// `<base>` tags, skips comments and the contents of raw-text elements such as `<script>` and
+/// `<style>`, and ignores `<title>` elements inside inline SVG or MathML. It is not a full HTML5
+/// tree builder: it reads tags wherever they appear, which is also what link-preview crawlers do.
+namespace linkpreview
+
+/// One Open Graph or Twitter card tag, in document order.
+@derive(std.Json, Eq, Show)
+pub struct Tag {
+    pub property: str
+    pub content: str
+}
+
+/// The metadata a page declares in its markup, with entities decoded and whitespace collapsed.
+/// URLs are kept as written; `resolve` makes them absolute.
+@derive(std.Json, Eq, Show)
+pub struct Page {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub canonical: Option<str> = .None
+    /// The first `<base href>`, which relative URLs on the page resolve against.
+    pub base: Option<str> = .None
+    /// The charset from `<meta charset>` or `<meta http-equiv="content-type">`, lowercased.
+    pub charset: Option<str> = .None
+    pub open_graph: Vec<Tag> = []
+    pub twitter: Vec<Tag> = []
+}
+
+/// One attribute of a start tag. Names are lowercased; values are as written.
+priv struct Attr {
+    name: str
+    value: str
+}
+
+/// A start tag and the offset just past its `>`.
+priv struct StartTag {
+    name: str
+    attrs: Vec<Attr>
+    end: u64
+    self_closing: bool
+}
+
+/// Whether `name` is an element whose contents are text, not markup, so a `<meta>` inside it is
+/// not a tag. `<template>` is markup, but it is never rendered, so it is skipped the same way.
+priv fn is_raw_text(name: str) -> bool {
+    match name {
+        "script" | "style" | "textarea" | "title" | "iframe" | "noembed" | "noframes" | "xmp" | "template" => true
+        _ => false
+    }
+}
+
+/// Extracts the preview metadata from `doc`.
+pub fn extract(doc: str) -> Page {
+    let lower = std.text.ascii_lower_str(doc)
+    let n = doc.len()
+    let page = Page {}
+    // Depth inside <svg> or <math>, where <title> is a tooltip, not the page title.
+    let foreign: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if doc.byte(i) != '<' || i + 1 >= n {
+            i += 1
+            continue
+        }
+        let next = doc.byte(i + 1)
+        if starts_at(lower, i, "<!--") {
+            i = after(lower, "-->", i + 4)
+        } else if next == '!' || next == '?' {
+            i = after(lower, ">", i + 2)
+        } else if next == '/' {
+            let name_end = name_end_at(lower, i + 2)
+            let name = lower[i + 2..name_end]
+            if (name == "svg" || name == "math") && foreign > 0 {
+                foreign -= 1
+            }
+            i = after(lower, ">", name_end)
+        } else if std.text.is_ascii_alpha(next) {
+            let tag = read_start_tag(doc, lower, i)
+            i = tag.end
+            if tag.name == "svg" || tag.name == "math" {
+                if !tag.self_closing {
+                    foreign += 1
+                }
+            } else if is_raw_text(tag.name) && !tag.self_closing {
+                let close = lower.find_from("</${tag.name}", i) ?? n
+                if tag.name == "title" && foreign == 0 && page.title.is_none() {
+                    page.title = non_empty(clean_text(html.decode_entities(doc[i..close].clone())))
+                }
+                i = after(lower, ">", close)
+            } else if foreign == 0 {
+                read_head_tag(tag, mut page)
+            }
+        } else {
+            i += 1
+        }
+    }
+    page
+}
+
+/// Records what a `<meta>`, `<link>` or `<base>` tag says about the page.
+priv fn read_head_tag(tag: StartTag, mut page: Page) {
+    if tag.name == "meta" {
+        if attr(tag, "charset") is .Some(cs) && page.charset.is_none() {
+            page.charset = non_empty(std.text.ascii_lower_str(cs.trim()))
+        }
+        let equiv = std.text.ascii_lower_str((attr(tag, "http-equiv") ?? "").trim())
+        let .Some(raw) = attr(tag, "content") else { return }
+        let content = clean_text(raw)
+        if equiv == "content-type" && page.charset.is_none() {
+            page.charset = charset_of(content)
+            return
+        }
+        let key = std.text.ascii_lower_str((attr(tag, "property") ?? attr(tag, "name") ?? "").trim())
+        if key.starts_with("og:") {
+            page.open_graph.push(Tag { property: key, content })
+        } else if key.starts_with("twitter:") {
+            page.twitter.push(Tag { property: key, content })
+        } else if key == "description" && page.description.is_none() {
+            page.description = non_empty(content)
+        }
+    } else if tag.name == "link" {
+        let rel = std.text.ascii_lower_str(attr(tag, "rel") ?? "")
+        if page.canonical.is_none() && has_token(rel, "canonical") && attr(tag, "href") is .Some(href) {
+            page.canonical = non_empty(href.trim())
+        }
+    } else if tag.name == "base" && page.base.is_none() && attr(tag, "href") is .Some(href) {
+        page.base = non_empty(href.trim())
+    }
+}
+
+/// The charset named in a `Content-Type` value such as `text/html; charset=UTF-8`, lowercased.
+pub fn charset_of(content_type: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(content_type)
+    let at = lower.find("charset=") ?? return .None
+    let rest = lower[at + 8..].trim().clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != ';' && !is_space(rest.byte(end)) {
+        end += 1
+    }
+    let value = rest[..end].clone().replace("\"", "").replace("'", "")
+    non_empty(value)
+}
+
+/// The value of attribute `name`, entity-decoded, if the tag has it.
+priv fn attr(tag: StartTag, name: str) -> Option<str> {
+    for a in tag.attrs {
+        if a.name == name {
+            return .Some(html.decode_entities_in(a.value, html.DecodeContext.Attribute))
+        }
+    }
+    .None
+}
+
+/// Reads the start tag whose `<` is at `i`. Quoted values may contain `>`.
+priv fn read_start_tag(doc: str, lower: str, i: u64) -> StartTag {
+    let n = doc.len()
+    let name_end = name_end_at(lower, i + 1)
+    let name = lower[i + 1..name_end].clone()
+    let attrs: Vec<Attr> = []
+    let j = name_end
+    let self_closing = false
+    loop {
+        while j < n && (is_space(doc.byte(j)) || doc.byte(j) == '/') {
+            self_closing = doc.byte(j) == '/'
+            j += 1
+        }
+        if j >= n {
+            break StartTag { name, attrs, end: n, self_closing }
+        }
+        if doc.byte(j) == '>' {
+            break StartTag { name, attrs, end: j + 1, self_closing }
+        }
+        self_closing = false
+        let start = j
+        // A name may begin with `=`, so step over the first byte before looking for the end.
+        j += 1
+        while j < n && !is_space(doc.byte(j)) && doc.byte(j) != '=' && doc.byte(j) != '>' && doc.byte(j) != '/' {
+            j += 1
+        }
+        let attr_name = lower[start..j].clone()
+        while j < n && is_space(doc.byte(j)) {
+            j += 1
+        }
+        let value = ""
+        if j < n && doc.byte(j) == '=' {
+            j += 1
+            while j < n && is_space(doc.byte(j)) {
+                j += 1
+            }
+            if j < n && (doc.byte(j) == '"' || doc.byte(j) == '\'') {
+                let quote = doc[j..j + 1]
+                let close = doc.find_from(quote, j + 1) ?? n
+                value = doc[j + 1..close].clone()
+                j = std.num.min(close + 1, n)
+            } else {
+                let vstart = j
+                while j < n && !is_space(doc.byte(j)) && doc.byte(j) != '>' {
+                    j += 1
+                }
+                value = doc[vstart..j].clone()
+            }
+        }
+        // The first of two attributes with the same name wins, as in browsers.
+        if !attrs.any({ a => a.name == attr_name }) {
+            attrs.push(Attr { name: attr_name, value })
+        }
+    }
+}
+
+/// The offset where a tag name that starts at `i` ends.
+priv fn name_end_at(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len() && !is_space(s.byte(j)) && s.byte(j) != '/' && s.byte(j) != '>' {
+        j += 1
+    }
+    j
+}
+
+/// The offset just past the next `lit` at or after `from`, or the end of `s`.
+priv fn after(s: str, lit: str, from: u64) -> u64 {
+    if from >= s.len() {
+        return s.len()
+    }
+    let at = s.find_from(lit, from) ?? return s.len()
+    at + lit.len()
+}
+
+priv fn starts_at(s: str, i: u64, lit: str) -> bool {
+    i + lit.len() <= s.len() && s[i..i + lit.len()] == lit
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+/// Whether the space-separated list `list` contains `token`.
+priv fn has_token(list: str, token: str) -> bool {
+    for t in list.split(" ") {
+        if t.trim() == token {
+            return true
+        }
+    }
+    false
+}
+
+/// `s` with every run of whitespace or control characters turned into one space, trimmed.
+/// Control characters go too, so a page can't send escape sequences to a terminal.
+pub fn clean_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20 || b == 0x7f {
+            gap = out.len() > 0
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn non_empty(move s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s) }
+}
