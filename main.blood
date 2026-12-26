@@ -1,0 +1,51 @@
+/// `link-preview`: prints the title, description, canonical URL, Open Graph and Twitter card tags
+/// of a web page or a local HTML file.
+namespace linkpreview
+
+pub const VERSION: str = "0.1.0"
+
+/// The exit status when the page cannot be read.
+pub const EXIT_UNREADABLE: u8 = 1
+
+/// link-preview reads a page's link preview tags. It never runs JavaScript.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Print the report as JSON")
+    json: bool,
+    @cli.Command(positional: true, value_name: "URL|FILE", help: "An http:// or https:// URL, or the path of a local HTML file")
+    source: str,
+}
+
+/// Runs the command with `args` (without the program name) and answers its exit status: 0 when
+/// the page was read, 1 when it could not be, 2 for a usage error.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    let a = cli.parse_versioned<Args>("link-preview", VERSION, args) catch {
+        u => return cli.report(u),
+    }
+    let doc = read_source(a.source) catch {
+        e => {
+            if a.json {
+                std.sys.Stdio.write_out(render_json_error(a.source, e.message)) ?? ()
+            } else {
+                std.sys.Stdio.eprintln("link-preview: ${e.message}")
+            }
+            return EXIT_UNREADABLE
+        },
+    }
+    let r = report(doc)
+    let text = if a.json { render_json(r) } else { render_text(r) }
+    // A closed pipe, as in `link-preview URL | head`, is not worth a message.
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => return EXIT_UNREADABLE,
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    // Loopback and private addresses are allowed: this is a tool a person runs against pages they
+    // choose, including ones on their own machine or network.
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+        run(std.os.args())
+    }
+}
