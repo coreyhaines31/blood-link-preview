@@ -1,0 +1,99 @@
+namespace linkpreview
+
+/// What one run of the command printed and returned.
+priv struct Run {
+    code: u8
+    out: str
+    err: str
+    base: str
+}
+
+/// Runs the command with `args` against a fresh fixture site. `{base}` in an argument becomes the
+/// site's address, such as `http://127.0.0.1:41234`.
+priv fn site_run(args: Vec<str>) -> Run
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    let page = std.sys.Fs.read_text("fixtures/full.html")?
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let argv = [a.replace("{base}", base) for a in args]
+    provide { Site(page) } {
+        race {
+            {
+                http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+                Run { code: 99, out: "", err: "the fixture server stopped", base: base.clone() }
+            },
+            {
+                provide { std.sys.Stdio.Capture, http.DnsLookup, http.ClientFetch(local_client_config()) } {
+                    let code = run(argv)
+                    Run {
+                        code,
+                        out: std.sys.Stdio.Capture.stdout_text()?,
+                        err: std.sys.Stdio.Capture.stderr_text()?,
+                        base: base.clone(),
+                    }
+                }
+            },
+        }
+    }
+}
+
+test "the report shows the final URL and each redirect" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = site_run(["{base}/old"])?
+        let base = r.base
+        assert r.code == 0 && r.err == ""
+        assert r.out.starts_with("Link preview for $base/old\n")
+        assert r.out.contains("\n  Final URL     $base/page\n  Status        200\n  Redirects     2\n")
+        assert r.out.contains("\n                1. 301 $base/old\n                2. 302 $base/moved\n")
+        assert r.out.contains("\n  Title         Acme Rockets – Launch faster\n")
+    }
+}
+
+test "--json prints the same report as JSON" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = site_run(["--json", "{base}/page"])?
+        assert r.code == 0 && r.err == ""
+        let root = std.json.Cursor.new(std.bytes.of_str(r.out))
+        assert root.field("final_url")?.as_str()? == "${r.base}/page"
+        assert root.field("status")?.as_u64()? == 200
+        assert root.field("preview")?.field("image")?.as_str()? == "https://acme.example/img/og-rockets.png"
+        assert root.field("twitter")?.index(0)?.field("content")?.as_str()? == "summary_large_image"
+    }
+}
+
+test "an unreadable page exits 1 with the reason" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r = site_run(["{base}/missing"])?
+        assert r.code == 1 && r.out == ""
+        assert r.err == "link-preview: HTTP 404 from ${r.base}/missing\n"
+        let j = site_run(["--json", "{base}/data.json"])?
+        assert j.code == 1
+        let root = std.json.Cursor.new(std.bytes.of_str(j.out))
+        assert root.field("source")?.as_str()? == "${j.base}/data.json"
+        assert root.field("error")?.as_str()?.ends_with("is not an HTML page (Content-Type: application/json)")
+    }
+}
+
+test "a local file is reported without a Fetched section" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+            assert run(["fixtures/full.html"]) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.starts_with("Link preview for fixtures/full.html\n\nPage\n")
+            assert out.ends_with("\nWarnings: none\n")
+        }
+    }
+}
+
+test "a missing file exits 1 and usage errors exit 2" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+            assert run(["fixtures/does-not-exist.html"]) == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("link-preview: cannot read file fixtures/does-not-exist.html: ")
+            assert run([]) == 2
+            assert run(["--nope", "fixtures/full.html"]) == 2
+            assert run(["a.html", "b.html"]) == 2
+        }
+    }
+}
