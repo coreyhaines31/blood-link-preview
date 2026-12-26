@@ -1,0 +1,98 @@
+namespace linkpreview
+
+priv fn fixture(name: str) -> Page needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    extract(std.sys.Fs.read_text("fixtures/$name")?)
+}
+
+priv fn tag(property: str, content: str) -> Tag {
+    Tag { property: property.clone(), content: content.clone() }
+}
+
+test "a complete page yields every field in document order" {
+    provide { std.sys.Host } {
+        let p = fixture("full.html")?
+        assert p.title == .Some("Acme Rockets – Launch faster")
+        assert p.description == .Some("Acme builds reusable rockets for small teams. Book a launch in minutes.")
+        assert p.canonical == .Some("https://acme.example/rockets")
+        assert p.charset == .Some("utf-8")
+        assert p.base == .None
+        assert p.open_graph == [
+            tag("og:type", "website"),
+            tag("og:site_name", "Acme"),
+            tag("og:title", "Acme Rockets"),
+            tag("og:description", "Reusable rockets for small teams."),
+            tag("og:url", "https://acme.example/rockets"),
+            tag("og:image", "https://acme.example/img/og-rockets.png"),
+            tag("og:image:width", "1200"),
+            tag("og:image:height", "630"),
+            tag("og:image:alt", "A rocket lifting off at dawn"),
+        ]
+        assert p.twitter == [
+            tag("twitter:card", "summary_large_image"),
+            tag("twitter:site", "@acme"),
+            tag("twitter:title", "Acme Rockets on X"),
+            tag("twitter:image", "https://acme.example/img/x-rockets.png"),
+        ]
+    }
+}
+
+test "comments, scripts, styles, templates and SVG titles are not metadata" {
+    provide { std.sys.Host } {
+        let p = fixture("tricky.html")?
+        assert p.title == .Some("The real title — tricky")
+        assert p.open_graph == [
+            tag("og:title", "Tom & Jerry's \"Show\""),
+            tag("og:description", "Single \"quoted\" > still inside"),
+            tag("og:image", "Content before property"),
+            tag("og:image", "https://cdn.example/second.png"),
+            tag("og:locale", "en_US"),
+        ]
+    }
+}
+
+test "the first description and canonical win, and rel is a token list" {
+    provide { std.sys.Host } {
+        let p = fixture("tricky.html")?
+        assert p.description == .Some("Unquoted")
+        assert p.canonical == .Some("https://example.com/tricky")
+        assert p.twitter == [tag("twitter:card", "summary"), tag("twitter:description", "Spread over lines")]
+    }
+}
+
+test "a page without metadata yields nothing" {
+    provide { std.sys.Host } {
+        let p = fixture("bare.html")?
+        assert p == Page {}
+    }
+}
+
+test "base, relative URLs and a legacy charset are kept as written" {
+    provide { std.sys.Host } {
+        let p = fixture("relative.html")?
+        assert p.base == .Some("/blog/")
+        assert p.canonical == .Some("posts/hello?ref=nav")
+        assert p.charset == .Some("windows-1252")
+        assert p.open_graph == [tag("og:image", "../img/cover.jpg"), tag("og:title", "Hello")]
+    }
+}
+
+test "unterminated markup ends the scan without trapping" {
+    assert extract("<title>Never closed") == Page { title: .Some("Never closed") }
+    assert extract("<meta property=\"og:title\" content=\"cut") == Page { open_graph: [tag("og:title", "cut")] }
+    assert extract("<!-- open comment <title>x</title>") == Page {}
+    assert extract("<") == Page {}
+    assert extract("</") == Page {}
+    assert extract("<meta") == Page {}
+}
+
+test "charset_of reads a Content-Type value" {
+    assert charset_of("text/html; charset=UTF-8") == .Some("utf-8")
+    assert charset_of("text/html;charset=\"ISO-8859-1\"; x=y") == .Some("iso-8859-1")
+    assert charset_of("text/html") == .None
+}
+
+test "clean_text collapses whitespace and drops control characters" {
+    assert clean_text("  a \n\t b  ") == "a b"
+    assert clean_text("red\x1b[31mtext") == "red [31mtext"
+    assert clean_text("") == ""
+}
