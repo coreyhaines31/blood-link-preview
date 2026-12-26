@@ -1,0 +1,133 @@
+namespace linkpreview
+
+/// `fixtures/$name` as if it had been fetched from `url`.
+priv fn fetched(name: str, url: str) -> Document needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Document {
+        source: url.clone(),
+        final_url: .Some(url.clone()),
+        status: .Some(200),
+        content_type: .Some("text/html"),
+        html: std.sys.Fs.read_text("fixtures/$name")?,
+    }
+}
+
+priv fn html_doc(html: str) -> Document {
+    Document { source: "page.html", html: html.clone() }
+}
+
+test "a complete page has a full share preview and no warnings" {
+    provide { std.sys.Host } {
+        let r = report(fetched("full.html", "https://acme.example/rockets?utm_source=x")?)
+        assert r.preview == Card {
+            title: .Some("Acme Rockets"),
+            description: .Some("Reusable rockets for small teams."),
+            image: .Some("https://acme.example/img/og-rockets.png"),
+            url: .Some("https://acme.example/rockets"),
+            site_name: .Some("Acme"),
+            card: .Some("summary_large_image"),
+        }
+        assert r.warnings == []
+        assert r.title == .Some("Acme Rockets – Launch faster")
+    }
+}
+
+test "relative URLs resolve against base href and the final URL" {
+    provide { std.sys.Host } {
+        let r = report(fetched("relative.html", "https://site.example/2026/hello")?)
+        assert r.canonical == .Some("https://site.example/blog/posts/hello?ref=nav")
+        assert r.preview.image == .Some("https://site.example/img/cover.jpg")
+        assert r.preview.url == .Some("https://site.example/blog/posts/hello?ref=nav")
+        assert r.warnings == [
+            "The title is 83 characters. Search results usually cut titles after about 60.",
+            "The meta description is 172 characters. Search results usually cut it after about 160.",
+            "No og:description. Facebook, LinkedIn and Slack fall back to the meta description.",
+            "og:image is a relative URL (../img/cover.jpg). Crawlers expect an absolute URL.",
+            "No og:url. Shares of this page may be counted under different URLs.",
+            "No twitter:card. X needs it to show a card for the link.",
+            "The page is encoded as windows-1252. v1 reads text as UTF-8, so accented or non-Latin characters may be wrong.",
+        ]
+    }
+}
+
+test "a local file keeps relative URLs as written" {
+    provide { std.sys.Host } {
+        let r = report(Document { source: "relative.html", html: std.sys.Fs.read_text("fixtures/relative.html")? })
+        assert r.canonical == .Some("posts/hello?ref=nav")
+        assert r.preview.image == .Some("../img/cover.jpg")
+    }
+}
+
+test "a bare page warns about every missing tag and previews its own URL" {
+    provide { std.sys.Host } {
+        let r = report(fetched("bare.html", "https://site.example/bare")?)
+        assert r.preview == Card { url: .Some("https://site.example/bare") }
+        assert r.warnings.len() == 8
+        assert r.warnings[0] == "No <title>. Search results and browser tabs fall back to the URL."
+        assert r.warnings[7] == "No twitter:card. X needs it to show a card for the link."
+    }
+}
+
+test "the preview falls back from Open Graph to Twitter to plain HTML" {
+    let tw = report(html_doc("<title>Plain</title><meta name=twitter:title content=Tweet><meta name=twitter:image content=https://x.example/t.png>"))
+    assert tw.preview.title == .Some("Tweet")
+    assert tw.preview.image == .Some("https://x.example/t.png")
+    let plain = report(html_doc("<title>Plain</title><meta name=description content=Desc>"))
+    assert plain.preview.title == .Some("Plain") && plain.preview.description == .Some("Desc")
+    let url_form = report(html_doc("<meta property=og:image:url content=https://x.example/u.png>"))
+    assert url_form.preview.image == .Some("https://x.example/u.png")
+    let empty_og = report(html_doc("<title>Plain</title><meta property=og:title content=''>"))
+    assert empty_og.preview.title == .Some("Plain")
+}
+
+test "the HTTP charset wins over the page's meta charset" {
+    provide { std.sys.Host } {
+        let doc = fetched("full.html", "https://acme.example/rockets")?
+        let r = report(Document { content_type: .Some("text/html; charset=ISO-8859-1"), ..doc })
+        assert r.warnings == ["The page is encoded as iso-8859-1. v1 reads text as UTF-8, so accented or non-Latin characters may be wrong."]
+    }
+}
+
+test "a redirect from https to http is a warning" {
+    provide { std.sys.Host } {
+        let doc = fetched("full.html", "http://acme.example/rockets")?
+        let r = report(Document { redirects: [Hop { url: "https://acme.example/r", status: 301 }], ..doc })
+        assert r.warnings == ["A redirect goes from https:// to http://. Some apps refuse to show a card for it."]
+        let safe = report(Document { redirects: [Hop { url: "http://acme.example/r", status: 301 }], ..fetched("full.html", "https://acme.example/rockets")? })
+        assert safe.warnings == []
+    }
+}
+
+test "the JSON report has the documented shape" {
+    provide { std.sys.Host } {
+        let json = render_json(report(fetched("full.html", "https://acme.example/rockets")?))
+        assert json.ends_with("}\n")
+        let root = std.json.Cursor.new(std.bytes.of_str(json))
+        assert root.field("final_url")?.as_str()? == "https://acme.example/rockets"
+        assert root.field("status")?.as_u64()? == 200
+        assert root.field("preview")?.field("card")?.as_str()? == "summary_large_image"
+        assert root.field("open_graph")?.index(0)?.field("property")?.as_str()? == "og:type"
+        let file = render_json(report(html_doc("<title>x</title>")))
+        assert file.contains("\"final_url\": null") && file.contains("\"redirects\": []")
+    }
+}
+
+test "the JSON error names the source and the reason" {
+    let json = render_json_error("https://a.example/", "HTTP 404 from https://a.example/")
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    assert root.field("source")?.as_str()? == "https://a.example/"
+    assert root.field("error")?.as_str()? == "HTTP 404 from https://a.example/"
+}
+
+test "the text report lists every section" {
+    provide { std.sys.Host } {
+        let text = render_text(report(fetched("full.html", "https://acme.example/rockets")?))
+        assert text.starts_with("Link preview for https://acme.example/rockets\n\nFetched\n")
+        assert text.contains("\n  Final URL     https://acme.example/rockets\n  Status        200\n  Redirects     none\n")
+        assert text.contains("\nOpen Graph (9)\n  og:type          website\n")
+        assert text.contains("\nTwitter card (4)\n  twitter:card   summary_large_image\n")
+        assert text.contains("\nShare preview\n  Title         Acme Rockets\n")
+        assert text.ends_with("\nWarnings: none\n")
+        let bare = render_text(report(html_doc("")))
+        assert !bare.contains("Fetched") && bare.contains("\nOpen Graph: none\n") && bare.contains("\nWarnings (8)\n  - No <title>.")
+    }
+}

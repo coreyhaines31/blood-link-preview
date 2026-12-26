@@ -1,0 +1,88 @@
+namespace linkpreview
+
+priv fn error_of(r: Result<Document, ReadError>) -> str {
+    match r {
+        .Err(e) => e.message.clone()
+        .Ok(_) => "no error"
+    }
+}
+
+test "a page is fetched over local HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Ok(doc) = site_fetch("/page")? else { assert false; return }
+        assert doc.status == .Some(200)
+        assert doc.final_url.is_some() && (doc.final_url ?? "").ends_with("/page")
+        assert doc.redirects.is_empty()
+        assert doc.content_type == .Some("text/html; charset=utf-8")
+        assert extract(doc.html).title == .Some("Acme Rockets – Launch faster")
+    }
+}
+
+test "redirects are followed and every hop is reported" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Ok(doc) = site_fetch("/old")? else { assert false; return }
+        let .Some(final_url) = doc.final_url else { assert false; return }
+        let base = final_url.replace("/page", "")
+        assert final_url == "$base/page"
+        assert doc.source == "$base/old"
+        assert doc.redirects == [Hop { url: "$base/old", status: 301 }, Hop { url: "$base/moved", status: 302 }]
+        assert doc.status == .Some(200)
+    }
+}
+
+test "a redirect loop, a missing Location and too many hops are read errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert error_of(site_fetch("/loop")?).starts_with("redirect loop at http://127.0.0.1:")
+        assert error_of(site_fetch("/no-location")?).ends_with("/no-location has no Location header")
+        assert error_of(site_fetch("/hop/0")?).starts_with("more than 10 redirects")
+    }
+}
+
+test "an error status and a non-HTML response are read errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let missing = error_of(site_fetch("/missing")?)
+        assert missing.starts_with("HTTP 404 from http://127.0.0.1:") && missing.ends_with("/missing")
+        assert error_of(site_fetch("/data.json")?).ends_with("is not an HTML page (Content-Type: application/json)")
+    }
+}
+
+test "a closed port is a read error" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(local_client_config()) } {
+        // Port 1 (tcpmux) is reserved and nothing listens on it here.
+        let err = error_of(try read_source("http://127.0.0.1:1/"))
+        assert err.starts_with("cannot fetch http://127.0.0.1:1/: could not connect")
+    }
+}
+
+test "a local file is read without the network" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let .Ok(doc) = try read_source("fixtures/full.html") else { assert false; return }
+        assert doc.source == "fixtures/full.html"
+        assert doc.final_url == .None && doc.status == .None && doc.redirects.is_empty()
+        assert extract(doc.html).canonical == .Some("https://acme.example/rockets")
+        let .Ok(prefixed) = try read_source("file://fixtures/bare.html") else { assert false; return }
+        assert prefixed.html.contains("no metadata")
+    }
+}
+
+test "a missing file is a read error that hints at URLs" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let err = error_of(try read_source("example.com"))
+        assert err.starts_with("cannot read file example.com: ")
+        assert err.ends_with("(to fetch a URL, start it with http:// or https://)")
+        assert error_of(try read_source("www.example.com/pricing")).ends_with("start it with http:// or https://)")
+        assert !error_of(try read_source("fixtures/nope")).contains("to fetch a URL")
+        assert !error_of(try read_source("nope.html")).contains("to fetch a URL")
+        assert !error_of(try read_source("./nope")).contains("to fetch a URL")
+    }
+}
+
+test "only http and https sources are URLs" {
+    assert is_url("https://example.com") && is_url("HTTP://example.com")
+    assert !is_url("example.com") && !is_url("file:///tmp/a.html") && !is_url("ftp://example.com")
+}
+
+test "HTML content types are recognized" {
+    assert is_html_type("text/html") && is_html_type("Text/HTML; charset=utf-8") && is_html_type("application/xhtml+xml")
+    assert !is_html_type("application/json") && !is_html_type("image/png")
+}

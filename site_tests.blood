@@ -1,0 +1,64 @@
+/// A small fixture site on a loopback port, for tests that fetch over real HTTP. Nothing here
+/// leaves the machine: the server listens on 127.0.0.1 only.
+namespace linkpreview
+
+/// Serves `fixtures/full.html` at `/page`, plus redirects and failure cases.
+priv layer Site(page: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/page", 0)?
+        b.add(.Get, "/old", 1)?
+        b.add(.Get, "/moved", 2)?
+        b.add(.Get, "/loop", 3)?
+        b.add(.Get, "/missing", 4)?
+        b.add(.Get, "/data.json", 5)?
+        b.add(.Get, "/no-location", 6)?
+        b.add(.Get, "/hop/{n}", 7)?
+        b.add(.Get, "/bare", 8)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")
+            // A relative redirect, then a relative path without a leading slash.
+            1 => http.Response.status(301).with_header("Location", "/moved")
+            2 => http.Response.status(302).with_header("Location", "page")
+            3 => http.Response.status(302).with_header("Location", "/loop")
+            4 => http.Response.text(404, "<title>Not found</title>").with_content_type("text/html")
+            5 => http.Response.text(200, "{\"title\": \"not html\"}").with_content_type("application/json")
+            6 => http.Response.status(302)
+            7 => {
+                let n = std.num.parse_u64(req.param(0) ?? "0") ?? 0
+                http.Response.status(307).with_header("Location", "/hop/${n + 1}")
+            }
+            _ => http.Response.text(200, "<p>No metadata here.</p>").with_content_type("text/html")
+        }
+    }
+}
+
+/// The client `main` uses, allowed to reach the loopback server.
+priv fn local_client_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+/// Fetches `path` from a fresh fixture site.
+priv fn site_fetch(path: str) -> Result<Document, ReadError>
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    let page = std.sys.Fs.read_text("fixtures/full.html")?
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    provide { Site(page) } {
+        race {
+            {
+                http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+                Result.Err(ReadError { message: "the fixture server stopped" })
+            },
+            {
+                provide { http.DnsLookup, http.ClientFetch(local_client_config()) } {
+                    try fetch("$base$path")
+                }
+            },
+        }
+    }
+}

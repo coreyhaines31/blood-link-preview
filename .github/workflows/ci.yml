@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the pinned Blood version
+        id: blood
+        run: |
+          version=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood ${{ steps.blood.outputs.version }}
+        env:
+          BLOOD_VERSION: ${{ steps.blood.outputs.version }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build -o link-preview
+
+      - name: Smoke test the binary on local fixtures
+        run: |
+          ./link-preview fixtures/full.html
+          ./link-preview --json fixtures/full.html > report.json
+          grep -q '"og:title"' report.json
+          if ./link-preview fixtures/missing.html; then
+            echo "expected a non-zero exit for a missing file" >&2
+            exit 1
+          fi

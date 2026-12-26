@@ -1,0 +1,289 @@
+/// Turns a document into a report: what the page declares, what a share card would most likely
+/// show, and what is missing. Renders it as text or JSON.
+namespace linkpreview
+
+/// What a link preview most likely shows. Each field takes the first of: the Open Graph tag, the
+/// Twitter tag, then the plain HTML value. URLs are absolute when the page's address is known.
+@derive(std.Json, Eq, Show)
+pub struct Card {
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub image: Option<str> = .None
+    pub url: Option<str> = .None
+    pub site_name: Option<str> = .None
+    pub card: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub source: str
+    pub final_url: Option<str> = .None
+    pub status: Option<u16> = .None
+    pub redirects: Vec<Hop> = []
+    pub content_type: Option<str> = .None
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    /// The canonical URL, made absolute when the page's address is known.
+    pub canonical: Option<str> = .None
+    pub open_graph: Vec<Tag> = []
+    pub twitter: Vec<Tag> = []
+    pub preview: Card = Card {}
+    pub warnings: Vec<str> = []
+}
+
+/// What `--json` prints when the page cannot be read.
+@derive(std.Json)
+priv struct Failure {
+    source: str
+    error: str
+}
+
+pub const TITLE_LIMIT: u64 = 60
+pub const DESCRIPTION_LIMIT: u64 = 160
+
+/// Builds the report for `doc`.
+pub fn report(move doc: Document) -> Report {
+    let page = extract(doc.html)
+    let base = base_url(doc.final_url, page.base)
+    let canonical = resolve_opt(base, page.canonical)
+    let preview = Card {
+        title: either(first(page.open_graph, "og:title"), either(first(page.twitter, "twitter:title"), page.title.clone())),
+        description: either(
+            first(page.open_graph, "og:description"),
+            either(first(page.twitter, "twitter:description"), page.description.clone()),
+        ),
+        image: resolve_opt(base, either(image_of(page.open_graph, "og:image"), image_of(page.twitter, "twitter:image"))),
+        url: resolve_opt(base, either(first(page.open_graph, "og:url"), either(page.canonical.clone(), doc.final_url.clone()))),
+        site_name: first(page.open_graph, "og:site_name"),
+        card: first(page.twitter, "twitter:card"),
+    }
+    // The HTTP header wins over the page's own <meta charset>, as in browsers.
+    let header_charset: Option<str> = match doc.content_type {
+        .Some(ct) => charset_of(ct)
+        .None => .None
+    }
+    let charset = either(header_charset, page.charset.clone())
+    let warnings = warnings_for(page, charset)
+    if downgrades(doc.redirects, doc.final_url) {
+        warnings.push("A redirect goes from https:// to http://. Some apps refuse to show a card for it.")
+    }
+    Report {
+        source: doc.source,
+        final_url: doc.final_url,
+        status: doc.status,
+        redirects: doc.redirects,
+        content_type: doc.content_type,
+        title: page.title,
+        description: page.description,
+        canonical,
+        open_graph: page.open_graph,
+        twitter: page.twitter,
+        preview,
+        warnings,
+    }
+}
+
+/// Problems a marketer would want to fix before sharing the link.
+priv fn warnings_for(page: Page, charset: Option<str>) -> Vec<str> {
+    let w: Vec<str> = []
+    match page.title {
+        .None => w.push("No <title>. Search results and browser tabs fall back to the URL.")
+        .Some(t) => {
+            let n = char_count(t)
+            if n > TITLE_LIMIT {
+                w.push("The title is $n characters. Search results usually cut titles after about $TITLE_LIMIT.")
+            }
+        }
+    }
+    match page.description {
+        .None => w.push("No meta description. Search engines pick their own snippet from the page.")
+        .Some(d) => {
+            let n = char_count(d)
+            if n > DESCRIPTION_LIMIT {
+                w.push("The meta description is $n characters. Search results usually cut it after about $DESCRIPTION_LIMIT.")
+            }
+        }
+    }
+    if page.canonical.is_none() {
+        w.push("No canonical link. Search engines guess which URL is the main one.")
+    }
+    if first(page.open_graph, "og:title").is_none() {
+        w.push("No og:title. Facebook, LinkedIn and Slack fall back to the <title>.")
+    }
+    if first(page.open_graph, "og:description").is_none() {
+        w.push("No og:description. Facebook, LinkedIn and Slack fall back to the meta description.")
+    }
+    match image_of(page.open_graph, "og:image") {
+        .None => w.push("No og:image. Most apps show the link without a picture.")
+        .Some(img) => if !is_absolute(img) {
+            w.push("og:image is a relative URL ($img). Crawlers expect an absolute URL.")
+        }
+    }
+    if first(page.open_graph, "og:url").is_none() {
+        w.push("No og:url. Shares of this page may be counted under different URLs.")
+    }
+    if first(page.twitter, "twitter:card").is_none() {
+        w.push("No twitter:card. X needs it to show a card for the link.")
+    }
+    if charset is .Some(cs) && cs != "utf-8" && cs != "utf8" {
+        w.push("The page is encoded as $cs. v1 reads text as UTF-8, so accented or non-Latin characters may be wrong.")
+    }
+    w
+}
+
+/// Whether a redirect in the chain leaves HTTPS for plain HTTP.
+priv fn downgrades(hops: Vec<Hop>, final_url: Option<str>) -> bool {
+    let urls = [std.text.ascii_lower_str(h.url) for h in hops]
+    if final_url is .Some(u) {
+        urls.push(std.text.ascii_lower_str(u))
+    }
+    for i in 1..urls.len() {
+        if urls[i - 1].starts_with("https://") && urls[i].starts_with("http://") {
+            return true
+        }
+    }
+    false
+}
+
+/// The first value of `property`, or of its `:url` and `:src` spellings, which some pages use
+/// for images.
+priv fn image_of(tags: Vec<Tag>, property: str) -> Option<str> {
+    either(first(tags, property), either(first(tags, "$property:url"), first(tags, "$property:src")))
+}
+
+priv fn first(tags: Vec<Tag>, property: str) -> Option<str> {
+    for t in tags {
+        if t.property == property && !t.content.is_empty() {
+            return .Some(t.content.clone())
+        }
+    }
+    .None
+}
+
+priv fn either(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    if a.is_some() { a } else { b }
+}
+
+/// The URL relative links on the page resolve against: the page's own address, adjusted by
+/// `<base href>` if it has one. `.None` for a local file without an absolute `<base>`.
+priv fn base_url(page_url: Option<str>, base: Option<str>) -> Option<str> {
+    let .Some(b) = base else { return page_url.clone() }
+    if is_absolute(b) {
+        return .Some(b.clone())
+    }
+    resolve_opt(page_url, .Some(b.clone()))
+}
+
+/// `href` resolved against `base`, or `href` as written when either is missing or invalid.
+pub fn resolve_opt(base: Option<str>, href: Option<str>) -> Option<str> {
+    let .Some(h) = href else { return .None }
+    let .Some(b) = base else { return .Some(h.clone()) }
+    let u = std.url.resolve(b, h) catch {
+        std.Malformed { .. } => return .Some(h.clone()),
+    }
+    .Some(u.href())
+}
+
+priv fn is_absolute(url: str) -> bool {
+    is_url(url)
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// The report as pretty-printed JSON, ending in a newline.
+pub fn render_json(r: Report) -> str {
+    let s = std.json.format_pretty(std.json.encode(r)) ?? std.json.encode(r)
+    s.push("\n")
+    s
+}
+
+/// The JSON `--json` prints when `source` cannot be read.
+pub fn render_json_error(source: str, error: str) -> str {
+    let s = std.json.format_pretty(std.json.encode(Failure { source: source.clone(), error: error.clone() })) ?? ""
+    s.push("\n")
+    s
+}
+
+/// The report as text for a terminal.
+pub fn render_text(r: Report) -> str {
+    let out = "Link preview for ${r.source}\n"
+    if r.final_url is .Some(final_url) {
+        section(mut out, "Fetched")
+        row(mut out, "Final URL", final_url)
+        row(mut out, "Status", "${r.status ?? 0}")
+        if r.redirects.is_empty() {
+            row(mut out, "Redirects", "none")
+        } else {
+            row(mut out, "Redirects", "${r.redirects.len()}")
+            for i in 0..r.redirects.len() {
+                let hop = r.redirects[i]
+                row(mut out, "", "${i + 1}. ${hop.status} ${hop.url}")
+            }
+        }
+        row(mut out, "Content type", r.content_type ?? "(not sent)")
+    }
+    section(mut out, "Page")
+    row(mut out, "Title", r.title ?? "(none)")
+    row(mut out, "Description", r.description ?? "(none)")
+    row(mut out, "Canonical", r.canonical ?? "(none)")
+    tags(mut out, "Open Graph", r.open_graph)
+    tags(mut out, "Twitter card", r.twitter)
+    section(mut out, "Share preview")
+    row(mut out, "Title", r.preview.title ?? "(none)")
+    row(mut out, "Description", r.preview.description ?? "(none)")
+    row(mut out, "Image", r.preview.image ?? "(none)")
+    row(mut out, "URL", r.preview.url ?? "(none)")
+    row(mut out, "Site name", r.preview.site_name ?? "(none)")
+    row(mut out, "Card type", r.preview.card ?? "(none)")
+    if r.warnings.is_empty() {
+        section(mut out, "Warnings: none")
+    } else {
+        section(mut out, "Warnings (${r.warnings.len()})")
+        for w in r.warnings {
+            out.push("  - $w\n")
+        }
+    }
+    out
+}
+
+priv fn section(mut out: str, name: str) {
+    out.push("\n$name\n")
+}
+
+/// One `label  value` line, with labels padded to one column.
+priv fn row(mut out: str, label: str, value: str) {
+    out.push("  ")
+    out.push(label)
+    for _ in label.len()..14 {
+        out.push(" ")
+    }
+    out.push(value)
+    out.push("\n")
+}
+
+priv fn tags(mut out: str, name: str, list: Vec<Tag>) {
+    if list.is_empty() {
+        section(mut out, "$name: none")
+        return
+    }
+    section(mut out, "$name (${list.len()})")
+    let width: u64 = 0
+    for t in list {
+        width = std.num.max(width, t.property.len())
+    }
+    for t in list {
+        out.push("  ")
+        out.push(t.property)
+        for _ in t.property.len()..width + 2 {
+            out.push(" ")
+        }
+        out.push(t.content)
+        out.push("\n")
+    }
+}
