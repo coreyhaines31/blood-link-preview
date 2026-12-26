@@ -1,0 +1,154 @@
+/// Loads the HTML for a URL or a local file. Nothing on the page is run: the body is only read.
+namespace linkpreview
+
+/// One redirect that was followed: the URL that answered and its status code.
+@derive(std.Json, Eq, Show)
+pub struct Hop {
+    pub url: str
+    pub status: u16
+}
+
+/// HTML and where it came from. URL-only fields are `.None` for a local file.
+@derive(Eq, Show)
+pub struct Document {
+    pub source: str
+    pub final_url: Option<str> = .None
+    pub status: Option<u16> = .None
+    pub redirects: Vec<Hop> = []
+    pub content_type: Option<str> = .None
+    pub html: str = ""
+}
+
+/// The page could not be read: a network or file error, a status outside 200 to 299, too many
+/// redirects, or a response that is not HTML.
+@derive(Eq, Show)
+pub struct ReadError {
+    pub message: str
+}
+
+pub const MAX_REDIRECTS: u64 = 10
+/// Pages larger than this are refused rather than cut, so the report never describes half a page.
+pub const MAX_PAGE_BYTES: u64 = 5 * 1024 * 1024
+pub const USER_AGENT: str = "blood-link-preview/0.1 (+https://github.com/coreyhaines31/blood-link-preview)"
+
+/// Whether `source` names a URL rather than a file.
+pub fn is_url(source: str) -> bool {
+    let lower = std.text.ascii_lower_str(source)
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Reads `source`: fetches it if it is an `http://` or `https://` URL, otherwise reads it as a file
+/// path. A `file://` prefix is accepted for files.
+pub fn read_source(source: str) -> Document needs { std.sys.Fs, http.Client } fails { ReadError } {
+    if is_url(source) {
+        return fetch(source)?
+    }
+    let path = if source.starts_with("file://") { source[7..].clone() } else { source.clone() }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => {
+            let hint = if looks_like_domain(source) { " (to fetch a URL, start it with http:// or https://)" } else { "" }
+            fail ReadError { message: "cannot read file $path: ${e.kind}$hint" }
+        },
+    }
+    Document { source: source.clone(), html: std.text.from_utf8_lossy(bytes.view_of()) }
+}
+
+/// Whether a source that is not a file looks like a URL without its scheme, such as
+/// `example.com/pricing`: its first path segment has a dot and it does not name an HTML file.
+priv fn looks_like_domain(source: str) -> bool {
+    let lower = std.text.ascii_lower_str(source)
+    let first = lower.split("/").get_cloned(0) ?? ""
+    let html_file = lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+    !lower.contains("://") && !html_file && first.contains(".") && !first.starts_with(".")
+}
+
+/// Fetches `url` with GET, following up to `MAX_REDIRECTS` redirects, and returns the final page.
+pub fn fetch(url: str) -> Document needs { http.Client } fails { ReadError } {
+    loop (current: str = url.clone(), redirects: Vec<Hop> = []) {
+        let resp = get(current)?
+        if is_redirect(resp.status) {
+            let .Some(location) = resp.header("location") else {
+                fail ReadError { message: "HTTP ${resp.status} redirect from $current has no Location header" }
+            }
+            if redirects.len() >= MAX_REDIRECTS {
+                fail ReadError { message: "more than $MAX_REDIRECTS redirects, starting at $url" }
+            }
+            let next = std.url.resolve(current, location.trim()) catch {
+                _ => fail ReadError { message: "redirect from $current to an invalid URL: $location" },
+            }
+            let next_url = next.href()
+            if next_url == current || redirects.any({ h => h.url == next_url }) {
+                fail ReadError { message: "redirect loop at $next_url" }
+            }
+            redirects.push(Hop { url: current.clone(), status: resp.status })
+            continue(next_url, redirects)
+        }
+        if resp.status < 200 || resp.status > 299 {
+            fail ReadError { message: "HTTP ${resp.status} from $current" }
+        }
+        let content_type = resp.header("content-type")
+        if content_type is .Some(ct) && !is_html_type(ct) {
+            fail ReadError { message: "$current is not an HTML page (Content-Type: $ct)" }
+        }
+        break Document {
+            source: url.clone(),
+            final_url: .Some(current.clone()),
+            status: .Some(resp.status),
+            redirects,
+            content_type,
+            html: std.text.from_utf8_lossy(resp.body.view_of()),
+        }
+    }
+}
+
+/// One GET request, without following redirects.
+priv fn get(url: str) -> http.ClientResponse needs { http.Client } fails { ReadError } {
+    let req = request(url) catch {
+        _ => fail ReadError { message: "could not build a request for $url" },
+    }
+    http.Client.execute(req) catch {
+        e => fail ReadError { message: describe(e) },
+    }
+}
+
+priv fn request(url: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5")?
+        .with_max_response_bytes(MAX_PAGE_BYTES)
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Whether a Content-Type names HTML or XHTML. Some servers send a page as `text/plain`, but a
+/// preview crawler would not read it either.
+pub fn is_html_type(content_type: str) -> bool {
+    let media = std.text.ascii_lower_str((content_type.split(";").get_cloned(0) ?? "").trim())
+    media == "text/html" || media == "application/xhtml+xml" || media.is_empty()
+}
+
+/// A one-line description of a client failure.
+priv fn describe(e: http.ClientError) -> str {
+    match e {
+        .Request { url, kind, .. } => {
+            let why = match kind {
+                .InvalidUrl { detail } => "invalid URL ($detail)"
+                .Connect { detail } => "could not connect ($detail)"
+                .Dns { host, detail } => "could not resolve $host ($detail)"
+                .Tls { detail, .. } => "TLS failed ($detail)"
+                .Timeout { phase } => "timed out (${phase})"
+                .Insecure => "plain http:// is not allowed"
+                .PrivateAddress { host, .. } => "$host is a private address"
+                .BodyRead { detail } | .Transport { detail } => "the connection failed ($detail)"
+                other => "${other}"
+            }
+            "cannot fetch $url: $why"
+        }
+        .Response { url, status, kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => "cannot fetch $url: the page is larger than $max bytes"
+            other => "cannot fetch $url: bad response (HTTP $status, ${other})"
+        }
+    }
+}
